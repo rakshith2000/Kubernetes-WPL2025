@@ -1,0 +1,18 @@
+# Namespace for the application
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: wpl2025
+  labels:
+    name: wpl2025
+---
+# ConfigMap for application configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wpl2025-config
+  namespace: wpl2025
+data:
+  FLASK_ENV: "production"
+  TIMEZONE: "Asia/Kolkata"
+  LOG_LEVEL: "INFO"
