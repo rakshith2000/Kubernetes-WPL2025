@@ -41,104 +41,107 @@ print_step() {
     echo -e "${CYAN}[STEP]${NC} $1"
 }
 
-# Main deployment function
-main() {
-    print_header "WPL2025 Kubernetes Deployment Starting..."
-    
-    # Step 1: Prerequisites check
-    print_step "1/8 Checking prerequisites..."
-    check_prerequisites
-    
-    # Step 2: Build Docker image
-    print_step "2/8 Building Docker image..."
-    build_docker_image
-    
-    # Step 3: Create namespace and config
-    print_step "3/8 Creating namespace and configuration..."
-    create_namespace_config
-    
-    # Step 4: Create secrets
-    print_step "4/8 Creating secrets..."
-    create_secrets
-    
-    # Step 5: Deploy database
-    print_step "5/8 Deploying PostgreSQL database..."
-    deploy_database
-    
-    # Step 6: Deploy application
-    print_step "6/8 Deploying WPL2025 application..."
-    deploy_application
-    
-    # Step 7: Setup ingress (optional)
-    print_step "7/8 Setting up ingress..."
-    setup_ingress
-    
-    # Step 8: Final verification
-    print_step "8/8 Verifying deployment..."
-    verify_deployment
-    
-    print_success "Deployment completed successfully!"
-    show_access_info
-}
-
 check_prerequisites() {
     # Check kubectl
     if ! command -v kubectl &> /dev/null; then
         print_error "kubectl is not installed. Please install kubectl first."
         exit 1
     fi
-    
+
     # Check Docker
     if ! command -v docker &> /dev/null; then
         print_error "Docker is not installed. Please install Docker first."
         exit 1
     fi
-    
-    # Check cluster connectivity
-    if ! kubectl cluster-info &> /dev/null; then
-        print_error "Cannot connect to Kubernetes cluster. Please check your kubeconfig."
-        exit 1
-    fi
-    
+
+    # Enhanced cluster connectivity check
+    print_status "Checking cluster connectivity..."
+    local retry_count=0
+    local max_retries=3
+
+    while [ $retry_count -lt $max_retries ]; do
+        if kubectl cluster-info &> /dev/null; then
+            print_success "✅ Kubernetes cluster is accessible!"
+            break
+        else
+            retry_count=$((retry_count + 1))
+            print_warning "❌ Cannot connect to cluster (attempt $retry_count/$max_retries)"
+
+            if [ $retry_count -lt $max_retries ]; then
+                print_status "🔄 Restarting kubelet and retrying..."
+                sudo systemctl restart kubelet
+                sleep 15
+            else
+                print_error "Cannot connect to Kubernetes cluster after $max_retries attempts."
+                print_error "Manual fix: sudo systemctl restart kubelet && sleep 15"
+                print_error "Then verify: kubectl get nodes"
+                exit 1
+            fi
+        fi
+    done
+
     # Check if required directories exist
     if [ ! -d "k8s" ]; then
         print_error "k8s directory not found. Please run this script from the project root."
         exit 1
     fi
-    
+
     print_success "All prerequisites met!"
 }
 
-build_docker_image() {
-    print_status "Building WPL2025 Docker image..."
-    
-    if docker build -t wpl2025:latest .; then
-        print_success "Docker image built successfully!"
-    else
-        print_error "Failed to build Docker image"
-        exit 1
-    fi
-    
-    # Show image info
-    docker images | grep wpl2025 | head -1
+ensure_storage_directories() {
+    print_status "Ensuring storage directories exist on all nodes..."
+
+    # Get all node names
+    local nodes=$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}')
+
+    for node in $nodes; do
+        print_status "Checking storage on node: $node"
+
+        # For hostPath storage, we need to ensure the directory exists
+        if [ "$node" = "$(hostname)" ]; then
+            # Local node (master)
+            sudo mkdir -p /data/postgres
+            sudo chmod 777 /data/postgres
+            print_success "Storage directory created on $node"
+        else
+            # Remote node - you might need to adjust this based on your setup
+            print_warning "Please ensure /data/postgres exists on node: $node"
+        fi
+    done
 }
 
 create_namespace_config() {
     print_status "Creating namespace and configuration..."
-    
-    kubectl apply -f k8s/namespace-config.yaml
-    
-    # Wait a moment for namespace to be ready
-    sleep 2
-    
-    print_success "Namespace and configuration created!"
+
+    # Check if namespace already exists
+    if kubectl get namespace wpl2025 &> /dev/null; then
+        print_warning "Namespace 'wpl2025' already exists, skipping creation"
+    else
+        if kubectl apply -f k8s/namespace-config.yaml; then
+            print_success "Namespace and configuration created!"
+        else
+            print_error "Failed to create namespace and configuration"
+            exit 1
+        fi
+    fi
+
+    # Wait for namespace to be ready
+    kubectl wait --for=condition=Active namespace/wpl2025 --timeout=30s || true
+
+    # Verify namespace is active
+    if kubectl get namespace wpl2025 -o jsonpath='{.status.phase}' | grep -q "Active"; then
+        print_success "Namespace is active and ready!"
+    else
+        print_warning "Namespace may not be fully ready, but continuing..."
+    fi
 }
 
 create_secrets() {
     print_status "Creating application secrets..."
-    
+
     kubectl apply -f k8s/secrets.yaml
-    
+
     # Verify secrets were created
     if kubectl get secrets wpl2025-secrets postgres-secrets &> /dev/null; then
         print_success "Secrets created successfully!"
@@ -149,19 +152,19 @@ create_secrets() {
 
 deploy_database() {
     print_status "Deploying PostgreSQL database..."
-    
-    # Create data directory on nodes (assuming hostPath storage)
-    print_status "Ensuring data directories exist on all nodes..."
-    
+
+    # Ensure storage directories exist
+    ensure_storage_directories
+
     # Apply database configuration
     kubectl apply -f k8s/database.yaml
-    
+
     # Wait for database to be ready
     print_status "Waiting for database to be ready (this may take a few minutes)..."
-    
+
     # Wait for PVC to be bound
     kubectl wait --for=condition=Bound pvc/postgres-pvc --timeout=120s
-    
+
     # Wait for database pod to be ready
     if kubectl wait --for=condition=ready pod -l app=postgres --timeout=300s; then
         print_success "Database deployed and ready!"
@@ -173,116 +176,44 @@ deploy_database() {
     fi
 }
 
-deploy_application() {
-    print_status "Deploying WPL2025 application..."
-    
-    kubectl apply -f k8s/deployment.yaml
-    
-    # Wait for application pods to be ready
-    print_status "Waiting for application pods to be ready..."
-    
-    if kubectl wait --for=condition=ready pod -l app=wpl2025 --timeout=300s; then
-        print_success "Application deployed and ready!"
-    else
-        print_error "Application deployment failed or timed out"
-        kubectl get pods -l app=wpl2025
-        kubectl describe pod -l app=wpl2025
-        exit 1
-    fi
-}
+# Main deployment function
+main() {
+    print_header "WPL2025 Kubernetes Deployment Starting..."
 
-setup_ingress() {
-    print_status "Setting up ingress (optional)..."
-    
-    # Check if ingress controller exists
-    if kubectl get ingressclass &> /dev/null; then
-        kubectl apply -f k8s/ingress.yaml
-        print_success "Ingress configured!"
-    else
-        print_warning "No ingress controller found. Skipping ingress setup."
-        print_warning "You can access the application via NodePort or LoadBalancer service."
-    fi
-}
+    # Step 1: Prerequisites check
+    print_step "1/8 Checking prerequisites..."
+    check_prerequisites
 
-verify_deployment() {
-    print_status "Verifying deployment..."
-    
-    echo ""
-    print_status "Pods status:"
-    kubectl get pods -o wide
-    
-    echo ""
-    print_status "Services status:"
-    kubectl get services
-    
-    echo ""
-    print_status "Persistent volumes:"
-    kubectl get pv,pvc
-    
-    # Check if all pods are running
-    if [ $(kubectl get pods --field-selector=status.phase=Running | wc -l) -gt 1 ]; then
-        print_success "All pods are running!"
-    else
-        print_warning "Some pods may not be running properly"
-    fi
-}
+    # Step 2: Build Docker image
+    print_step "2/8 Building Docker image..."
+    build_docker_image
 
-show_access_info() {
-    print_header "🎉 WPL2025 Deployment Completed!"
-    
-    echo ""
-    print_status "Application Access Information:"
-    
-    # Get service info
-    SERVICE_TYPE=$(kubectl get service wpl2025-service -o jsonpath='{.spec.type}')
-    
-    case $SERVICE_TYPE in
-        "LoadBalancer")
-            EXTERNAL_IP=$(kubectl get service wpl2025-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-            if [ -n "$EXTERNAL_IP" ]; then
-                echo -e "  ${GREEN}LoadBalancer URL:${NC} http://$EXTERNAL_IP"
-            else
-                echo -e "  ${YELLOW}LoadBalancer IP pending...${NC} Run 'kubectl get services' to check"
-            fi
-            ;;
-        "NodePort")
-            NODE_PORT=$(kubectl get service wpl2025-service -o jsonpath='{.spec.ports[0].nodePort}')
-            NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="ExternalIP")].address}')
-            if [ -z "$NODE_IP" ]; then
-                NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-            fi
-            echo -e "  ${GREEN}NodePort URL:${NC} http://$NODE_IP:$NODE_PORT"
-            ;;
-        *)
-            echo -e "  ${YELLOW}Service type: $SERVICE_TYPE${NC}"
-            ;;
-    esac
-    
-    echo ""
-    print_status "Useful Commands:"
-    echo "  📊 View pods:           kubectl get pods"
-    echo "  🔍 View services:       kubectl get services"
-    echo "  📜 View logs:           kubectl logs -l app=wpl2025 -f"
-    echo "  📈 Scale app:           kubectl scale deployment wpl2025-app --replicas=5"
-    echo "  🔧 Debug pod:           kubectl describe pod <pod-name>"
-    echo "  💻 Shell into pod:      kubectl exec -it <pod-name> -- /bin/bash"
-    echo "  🗄️  Database shell:      kubectl exec -it <postgres-pod> -- psql -U wpluser -d wpl2025"
-    echo "  🧹 Cleanup:             kubectl delete -f k8s/"
-    
-    echo ""
-    print_status "Port Forwarding (for local testing):"
-    echo "  kubectl port-forward service/wpl2025-service 8080:80"
-    echo "  Then access: http://localhost:8080"
-    
-    echo ""
-    print_status "Monitoring:"
-    echo "  📊 Resource usage:      kubectl top pods"
-    echo "  📋 Events:              kubectl get events --sort-by=.metadata.creationTimestamp"
-    echo "  🔄 HPA status:          kubectl get hpa"
-    
-    echo ""
-    print_header "Deployment Summary"
-    kubectl get all
+    # Step 3: Create namespace and config
+    print_step "3/8 Creating namespace and configuration..."
+    create_namespace_config
+
+    # Step 4: Create secrets
+    print_step "4/8 Creating secrets..."
+    create_secrets
+
+    # Step 5: Deploy database
+    print_step "5/8 Deploying PostgreSQL database..."
+    deploy_database
+
+    # Step 6: Deploy application
+    print_step "6/8 Deploying WPL2025 application..."
+    deploy_application
+
+    # Step 7: Setup ingress (optional)
+    print_step "7/8 Setting up ingress..."
+    setup_ingress
+
+    # Step 8: Final verification
+    print_step "8/8 Verifying deployment..."
+    verify_deployment
+
+    print_success "Deployment completed successfully!"
+    show_access_info
 }
 
 # Handle script interruption
